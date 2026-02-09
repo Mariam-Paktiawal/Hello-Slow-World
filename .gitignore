@@ -1,0 +1,24 @@
+# Compiled Objects
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+
+# Compiled Benchmark Binary
+benchmark/fork_exit_bench
+
+# Kernel Source Trees
+linux*/
+
+# OS Junk
+.DS_Store
+Thumbs.db
+
+# Editor and IDE files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
