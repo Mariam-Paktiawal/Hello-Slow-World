@@ -1,0 +1,175 @@
+diff --git a/fs/exec.c b/fs/exec.c
+index 9723f0326..0632673c8 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1157,7 +1157,11 @@ static int de_thread(struct task_struct *tsk)
+ 		transfer_pid(leader, tsk, PIDTYPE_PGID);
+ 		transfer_pid(leader, tsk, PIDTYPE_SID);
+ 
+-		list_replace_rcu(&leader->tasks, &tsk->tasks);
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++        	slist_replace(&leader->tasks, &tsk->tasks, &init_task.tasks);
++#else
++        	list_replace_rcu(&leader->tasks, &tsk->tasks);
++#endif
+ 		list_replace_init(&leader->sibling, &tsk->sibling);
+ 
+ 		tsk->group_leader = tsk;
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index cd049e68c..4eb6621e0 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -45,6 +45,9 @@
+ #include <linux/rv.h>
+ #include <linux/livepatch_sched.h>
+ #include <linux/uidgid_types.h>
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++#include <linux/slist.h>
++#endif
+ #include <asm/kmap_size.h>
+ 
+ /* task_struct member predeclarations (sorted alphabetically): */
+@@ -875,7 +878,12 @@ struct task_struct {
+ 
+ 	struct sched_info		sched_info;
+ 
+-	struct list_head		tasks;
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++        struct slist_head                tasks;
++#else
++        struct list_head                 tasks;
++#endif
++
+ #ifdef CONFIG_SMP
+ 	struct plist_node		pushable_tasks;
+ 	struct rb_node			pushable_dl_tasks;
+diff --git a/include/linux/sched/signal.h b/include/linux/sched/signal.h
+index 4b7664c56..599ac2d22 100644
+--- a/include/linux/sched/signal.h
++++ b/include/linux/sched/signal.h
+@@ -628,11 +628,19 @@ static inline unsigned long sigsp(unsigned long sp, struct ksignal *ksig)
+ extern void __cleanup_sighand(struct sighand_struct *);
+ extern void flush_itimer_signals(void);
+ 
++#ifdef CONFIG_SINGLY_LINKED_TASKS
+ #define tasklist_empty() \
+-	list_empty(&init_task.tasks)
++        slist_empty(&init_task.tasks)
+ 
+ #define next_task(p) \
+-	list_entry_rcu((p)->tasks.next, struct task_struct, tasks)
++        container_of((p)->tasks.next, struct task_struct, tasks)
++#else
++#define tasklist_empty() \
++        list_empty(&init_task.tasks)
++
++#define next_task(p) \
++        list_entry_rcu((p)->tasks.next, struct task_struct, tasks)
++#endif
+ 
+ #define for_each_process(p) \
+ 	for (p = &init_task ; (p = next_task(p)) != &init_task ; )
+diff --git a/init/Kconfig b/init/Kconfig
+index 429604497..36fb729d8 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -2006,3 +2006,16 @@ config ARCH_HAS_SYNC_CORE_BEFORE_USERMODE
+ # <asm/syscall_wrapper.h>.
+ config ARCH_HAS_SYSCALL_WRAPPER
+ 	def_bool n
++config SINGLY_LINKED_TASKS
++	bool "Use singly-linked list for task management (EXPERIMENTAL)"
++	default n
++	help
++	  This option replaces the doubly-linked process list with a
++	  singly-linked list, saving 8 bytes per process. When enabled,
++	  process creation uses O(n) tail insertion and process exit uses
++	  O(n) traversal removal, instead of the O(1) doubly-linked list
++	  operations.
++
++	  WARNING: Enabling this will degrade process fork/exit performance.
++
++	  If unsure, say N.
+diff --git a/init/init_task.c b/init/init_task.c
+index 4daee6d76..013420097 100644
+--- a/init/init_task.c
++++ b/init/init_task.c
+@@ -91,7 +91,11 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
+ 		.run_list	= LIST_HEAD_INIT(init_task.rt.run_list),
+ 		.time_slice	= RR_TIMESLICE,
+ 	},
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++	.tasks		= SLIST_HEAD_INIT(init_task.tasks),
++#else
+ 	.tasks		= LIST_HEAD_INIT(init_task.tasks),
++#endif
+ #ifdef CONFIG_SMP
+ 	.pushable_tasks	= PLIST_NODE_INIT(init_task.pushable_tasks, MAX_PRIO),
+ #endif
+diff --git a/kernel/Makefile b/kernel/Makefile
+index ce105a555..3f0640d0f 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -15,6 +15,7 @@ obj-y     = fork.o exec_domain.o panic.o \
+ obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
++obj-$(CONFIG_SINGLY_LINKED_TASKS) += slist.o
+ 
+ ifdef CONFIG_FUNCTION_TRACER
+ # Do not trace internal ftrace files
+diff --git a/kernel/cgroup/cgroup.c b/kernel/cgroup/cgroup.c
+index 41dd043df..3f39fffa5 100644
+--- a/kernel/cgroup/cgroup.c
++++ b/kernel/cgroup/cgroup.c
+@@ -6020,8 +6020,11 @@ static void __init cgroup_init_subsys(struct cgroup_subsys *ss, bool early)
+ 	/* At system boot, before all subsystems have been
+ 	 * registered, no tasks have been forked, so we don't
+ 	 * need to invoke fork callbacks here. */
+-	BUG_ON(!list_empty(&init_task.tasks));
+-
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++        BUG_ON(!slist_empty(&init_task.tasks));
++#else
++        BUG_ON(!list_empty(&init_task.tasks));
++#endif
+ 	BUG_ON(online_css(css));
+ 
+ 	cgroup_unlock();
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 6dddcd96e..4e624ef7c 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -133,8 +133,12 @@ static void __unhash_process(struct task_struct *p, bool group_dead)
+ 		detach_pid(p, PIDTYPE_PGID);
+ 		detach_pid(p, PIDTYPE_SID);
+ 
+-		list_del_rcu(&p->tasks);
+-		list_del_init(&p->sibling);
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++    		slist_del(&p->tasks, &init_task.tasks);
++#else
++    		list_del_rcu(&p->tasks);
++#endif
++    		list_del_init(&p->sibling);
+ 		__this_cpu_dec(process_counts);
+ 	}
+ 	list_del_rcu(&p->thread_node);
+diff --git a/kernel/fork.c b/kernel/fork.c
+index fd38f15df..1ea8b779b 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2701,8 +2701,12 @@ __latent_entropy struct task_struct *copy_process(
+ 			p->signal->has_child_subreaper = p->real_parent->signal->has_child_subreaper ||
+ 							 p->real_parent->signal->is_child_subreaper;
+ 			list_add_tail(&p->sibling, &p->real_parent->children);
++#ifdef CONFIG_SINGLY_LINKED_TASKS
++    			slist_add_tail(&p->tasks, &init_task.tasks);
++#else
+ 			list_add_tail_rcu(&p->tasks, &init_task.tasks);
+-			attach_pid(p, PIDTYPE_TGID);
++#endif
++            		attach_pid(p, PIDTYPE_TGID);
+ 			attach_pid(p, PIDTYPE_PGID);
+ 			attach_pid(p, PIDTYPE_SID);
+ 			__this_cpu_inc(process_counts);

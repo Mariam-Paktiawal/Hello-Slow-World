@@ -13,12 +13,12 @@ struct slist_head {
 
 static inline void INIT_SLIST_HEAD(struct slist_head *head)
 {
-	// TODO
+	head->next = head;
 }
 
 static inline int slist_empty(const struct slist_head *head)
 {
-	// TODO
+	return head->next == head;
 }
 
 void slist_add_tail(struct slist_head *new, struct slist_head *head);
